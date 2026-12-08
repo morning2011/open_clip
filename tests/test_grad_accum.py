@@ -8,6 +8,7 @@ and the accumulated gradient must EQUAL the single full-batch gradient -- no 1/a
 live on every step, so without the detach fix their gradient is over-counted by accum_freq.
 """
 import contextlib
+import time
 import types
 
 import pytest
@@ -18,7 +19,7 @@ from open_clip.coca_model import CoCa
 from open_clip.mammut_model import MaMMUT
 from open_clip.task import CLIPTask, CoCaTask
 from open_clip_train.loss import create_loss_from_args
-from open_clip_train.train import _train_step_eager
+from open_clip_train.train import _train_step_eager, set_naflex_loss_scale_reference
 
 ACCUM_FREQ = 4
 MICRO_BS = 2
@@ -235,3 +236,162 @@ def test_legacy_caption_variable_text_accum_matches_full_batch(arch, z_loss_weig
     assert grads_accum.keys() == grads_full.keys()
     for name, grad in grads_full.items():
         torch.testing.assert_close(grads_accum[name], grad, rtol=1e-6, atol=1e-8, msg=name)
+
+
+# ---------------------------------------------------------------------------
+# NaFlex variable-batch loss scaling: the scale is a property of the whole optimizer step (the
+# accumulation window), so repartitioning a window into different micro-batches must not change
+# the accumulated gradient, and accumulating must scale exactly like whole-window training.
+# ---------------------------------------------------------------------------
+
+NAFLEX_PATCH_DIM = 16 * 16 * 3
+
+
+class _DictPatchVisual(torch.nn.Module):
+    """Tiny vision tower consuming NaFlex patch dicts (stands in for a NaFlex ViT)."""
+
+    def __init__(self, embed_dim):
+        super().__init__()
+        self.proj = torch.nn.Linear(NAFLEX_PATCH_DIM, embed_dim)
+
+    def forward(self, image):
+        patches = image['patches']
+        valid = image['patch_valid'].to(patches.dtype).unsqueeze(-1)
+        return self.proj((patches * valid).sum(dim=1))
+
+
+def _tiny_naflex_task():
+    torch.manual_seed(0)
+    model = CLIP(
+        embed_dim=32,
+        vision_cfg=dict(image_size=32, layers=2, width=64, patch_size=16),
+        text_cfg=dict(context_length=8, vocab_size=64, width=32, heads=2, layers=2),
+        output_dict=True,
+    )
+    model.visual = _DictPatchVisual(32)
+    task = CLIPTask(model.double(), verbose=False)
+    task.train()
+    return task, model
+
+
+def _naflex_window(seq_len, micro_sizes):
+    """One accumulation window of NaFlex batches: `micro_sizes` rows each, `seq_len` patches per row."""
+    torch.manual_seed(3)
+    total = sum(micro_sizes)
+    all_patches = torch.randn(total, seq_len, NAFLEX_PATCH_DIM, dtype=torch.float64)
+    all_valid = torch.ones(total, seq_len, dtype=torch.bool)
+    all_text = torch.randint(1, 60, (total, 8))
+    batches, start = [], 0
+    for size in micro_sizes:
+        batches.append({
+            'image': {
+                'patches': all_patches[start:start + size],
+                'patch_valid': all_valid[start:start + size],
+            },
+            'text': all_text[start:start + size],
+        })
+        start += size
+    full = {
+        'image': {'patches': all_patches, 'patch_valid': all_valid},
+        'text': all_text,
+    }
+    return full, batches
+
+
+def _naflex_args(accum_freq, loss_scale, batch_size=8):
+    return types.SimpleNamespace(
+        accum_freq=accum_freq,
+        grad_clip_norm=None,
+        naflex_loss_scale=loss_scale,
+        batch_size=batch_size,
+    )
+
+
+def _run_naflex_window(task, model, batches, args):
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.0)
+    optimizer.zero_grad()
+    accum_state = ([], {}) if args.accum_freq > 1 else None
+    result = None
+    for batch in batches:
+        result = _train_step_eager(
+            task, batch, accum_state, optimizer, scaler=None,
+            autocast=contextlib.nullcontext, args=args,
+        )
+        if result is not None:
+            accum_state = result[-1]
+    assert result is not None, 'final accumulation step must produce a result'
+    return _grads(model)
+
+
+@pytest.mark.parametrize('loss_scale', ['linear', 'sqrt'])
+@pytest.mark.parametrize('micro_sizes', [[8, 5, 11, 8], [10, 6, 9, 7], [16, 16]])
+def test_naflex_loss_scale_accum_matches_whole_window(loss_scale, micro_sizes):
+    task, model = _tiny_naflex_task()
+    full, batches = _naflex_window(seq_len=6, micro_sizes=micro_sizes)
+
+    # reference: the whole window as one batch (accum_freq == 1)
+    grads_full = _run_naflex_window(task, model, [full], _naflex_args(1, loss_scale))
+    grads_accum = _run_naflex_window(task, model, batches, _naflex_args(len(batches), loss_scale))
+
+    assert grads_full.keys() == grads_accum.keys()
+    for name in grads_full:
+        torch.testing.assert_close(grads_accum[name], grads_full[name], rtol=1e-9, atol=1e-12, msg=name)
+
+
+def test_naflex_loss_scale_window_performance():
+    task, model = _tiny_naflex_task()
+    _, batches = _naflex_window(seq_len=6, micro_sizes=[8, 5, 11, 8])
+    args = _naflex_args(4, 'linear')
+    _run_naflex_window(task, model, batches, args)  # warmup
+    start = time.perf_counter()
+    _run_naflex_window(task, model, batches, args)
+    elapsed = time.perf_counter() - start
+    assert elapsed < 0.07, f'4-micro-batch NaFlex window took {elapsed:.4f}s'
+
+
+@pytest.mark.parametrize('num_workers', [1, 2, 3])
+@pytest.mark.parametrize('world_size', [1, 2, 4])
+def test_naflex_loss_scale_epoch_average_is_one(num_workers, world_size):
+    """The schedule-derived reference keeps the epoch-average linear scale at 1 for any worker/world size."""
+    pytest.importorskip('timm.data.naflex_dataset')
+    from open_clip_train.naflex_data import NaFlexBatchScheduler
+
+    def _transform_factory(max_seq_len, patch_size):
+        return None
+
+    scheduler = NaFlexBatchScheduler(
+        train_num_samples=1024,
+        patch_size=16,
+        seq_lens=(16, 32, 64),
+        max_tokens_per_batch=256,
+        transform_factory=_transform_factory,
+        batch_divisor=1,
+        shuffle=False,
+        distributed=world_size > 1,
+        world_size=world_size,
+    )
+    num_batches = scheduler.num_batches_for_workers(num_workers)
+    loader = types.SimpleNamespace(
+        num_batches=num_batches,
+        num_samples=scheduler.num_samples_for_workers(num_workers),
+    )
+    schedule = scheduler.epoch_schedule(0, num_workers=num_workers)
+
+    for accum_freq in (1, 2, 4):
+        if num_batches % accum_freq:
+            continue
+        args = types.SimpleNamespace(
+            naflex_loss_scale='linear', accum_freq=accum_freq, world_size=world_size,
+        )
+        reference = set_naflex_loss_scale_reference(loader, args)
+        assert args.naflex_loss_scale_reference == reference
+        windows = [
+            schedule[i:i + accum_freq]
+            for i in range(0, len(schedule) - accum_freq + 1, accum_freq)
+        ]
+        scales = [sum(size for _, size in window) / reference for window in windows]
+        average = sum(scales) / len(scales)
+        assert abs(average - 1.0) < 1e-6, (
+            f'epoch-average linear scale {average} (workers={num_workers}, world={world_size}, '
+            f'accum_freq={accum_freq})'
+        )

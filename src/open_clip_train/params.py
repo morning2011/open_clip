@@ -902,7 +902,9 @@ def parse_args(args):
         choices=("none", "linear", "sqrt"),
         default="none",
         help=(
-            "Scale NaFlex training loss by actual local batch size relative to --batch-size. "
+            "Scale the NaFlex training loss of each optimizer step by its effective (accumulation-window) "
+            "batch size relative to the mean step batch size of the epoch schedule, so the epoch-average "
+            "linear scale is 1. Falls back to --batch-size as the reference when no schedule is available. "
             "Defaults to no scaling."
         ),
     )

@@ -217,6 +217,12 @@ def _train_step_eager(task, batch, accum_state, optimizer, scaler, autocast, arg
     # Re-do the forward pass for those batches, and use the cached features from the other batches as negatives.
     # Call backwards each time, but only step optimizer at the end.
     optimizer.zero_grad()
+    step_batch_size = sum(task.batch_size(accum_batch) for accum_batch in accum_batches)
+    # One loss scale for the whole accumulation window (see get_naflex_loss_scale): each micro-batch
+    # backward below yields one term of the chain-rule partition of the full-window loss gradient,
+    # so scaling the micro-batches individually would make the accumulated gradient depend on how
+    # the window happened to be partitioned into micro-batches.
+    loss_scale = get_naflex_loss_scale(accum_batches[0], args, task, batch_size=step_batch_size)
     for j in range(args.accum_freq):
         batch_j = accum_batches[j]
 
@@ -253,7 +259,6 @@ def _train_step_eager(task, batch, accum_state, optimizer, scaler, autocast, arg
                 total_loss = sum(v for k, v in losses.items() if k.endswith('_loss'))
                 losses["loss"] = total_loss
 
-            loss_scale = get_naflex_loss_scale(batch_j, args, task)
             if loss_scale != 1.0:
                 total_loss = total_loss * loss_scale
             backward(total_loss, scaler)
@@ -261,7 +266,6 @@ def _train_step_eager(task, batch, accum_state, optimizer, scaler, autocast, arg
         if use_fsdp_no_sync:
             task.trainable_module.set_requires_gradient_sync(True)
 
-    step_batch_size = sum(task.batch_size(accum_batch) for accum_batch in accum_batches)
     _finish_eager_train_step(task, optimizer, scaler, args)
     return losses, report, step_batch_size, ([], {})
 
@@ -271,15 +275,32 @@ def is_naflex_batch(batch):
     return isinstance(image, dict) and "patches" in image
 
 
-def get_naflex_loss_scale(batch, args, task):
+def get_naflex_loss_scale(batch, args, task, batch_size=None):
+    """Loss scale for one NaFlex optimizer step.
+
+    The scale is a property of the whole optimizer step (the full accumulation window), never of a
+    single micro-batch: with cached-feature accumulation each micro-batch backward yields one term
+    of the chain-rule partition of the full-window loss gradient, so every micro-batch of a window
+    must use the SAME scale -- the one whole-window (accum_freq == 1) training would apply -- or the
+    accumulated gradient depends on how the window happened to be partitioned. ``batch_size`` is the
+    optimizer-step batch size; callers pass the window total when accumulating.
+
+    The reference is the mean optimizer-step batch size of the epoch schedule
+    (``args.naflex_loss_scale_reference``, set by train_one_epoch), so the epoch-average linear
+    scale is 1 and the effective learning rate does not drift with the nominal --batch-size. Falls
+    back to --batch-size when no schedule reference has been computed.
+    """
     loss_scale = getattr(args, "naflex_loss_scale", "none")
     if loss_scale in (None, "none") or not is_naflex_batch(batch):
         return 1.0
 
-    batch_size = task.batch_size(batch)
-    reference_batch_size = getattr(args, "batch_size", None)
+    if batch_size is None:
+        batch_size = task.batch_size(batch)
+    reference_batch_size = getattr(args, "naflex_loss_scale_reference", None)
+    if reference_batch_size is None:
+        reference_batch_size = getattr(args, "batch_size", None)
     if reference_batch_size is None or reference_batch_size <= 0:
-        raise ValueError("NaFlex loss scaling requires a positive --batch-size reference.")
+        raise ValueError("NaFlex loss scaling requires a positive reference batch size.")
 
     scale = batch_size / reference_batch_size
     if loss_scale == "linear":
@@ -287,6 +308,29 @@ def get_naflex_loss_scale(batch, args, task):
     if loss_scale == "sqrt":
         return math.sqrt(scale)
     raise ValueError(f"Unsupported NaFlex loss scale: {loss_scale}")
+
+
+def set_naflex_loss_scale_reference(dataloader, args):
+    """Set ``args.naflex_loss_scale_reference`` to the mean optimizer-step batch size (per rank).
+
+    The counts come from the NaFlex epoch schedule (already padded for dataloader workers and world
+    size, and seeded identically on every rank), so the reference is deterministic and the
+    epoch-average linear scale is 1 regardless of worker or training-process counts. Only NaFlex
+    batches consume the reference, so harmless values on dense loaders are never read. Returns the
+    reference, or None when it cannot be derived from the loader counts.
+    """
+    if getattr(args, "naflex_loss_scale", "none") in (None, "none"):
+        return None
+    num_batches = getattr(dataloader, "num_batches", None)
+    num_samples = getattr(dataloader, "num_samples", None)
+    accum_freq = max(1, getattr(args, "accum_freq", 1) or 1)
+    steps = num_batches // accum_freq if num_batches else 0
+    if not num_samples or steps <= 0:
+        return None
+    world_size = max(1, getattr(args, "world_size", 1) or 1)
+    reference = (num_samples / world_size) / steps
+    args.naflex_loss_scale_reference = reference
+    return reference
 
 
 def train_one_epoch(state: TrainState, data, args, tb_writer=None):
@@ -327,6 +371,7 @@ def train_one_epoch(state: TrainState, data, args, tb_writer=None):
     data['train'].set_epoch(epoch)  # set epoch in process safe manner via sampler or shared_epoch
     dataloader = data['train'].dataloader
     num_batches_per_epoch = dataloader.num_batches // args.accum_freq
+    set_naflex_loss_scale_reference(dataloader, args)
     sample_digits = math.ceil(math.log(dataloader.num_samples + 1, 10))
 
     accum_state = ([], {}) if args.accum_freq > 1 else None
