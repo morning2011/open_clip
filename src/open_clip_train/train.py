@@ -23,7 +23,16 @@ except ImportError:
 from open_clip import get_input_dtype
 from open_clip.task import get_model_from_task
 from open_clip_train.distributed import is_master
-from open_clip_train.eval_utils import iter_eval_batches, log_eval_metrics, maybe_compute_generative_loss
+from open_clip_train.eval_utils import (
+    CaptionLossAccumulator,
+    _alignment_from_value,
+    caption_logits_batch_stats,
+    caption_scalar_batch_stats,
+    iter_eval_batches,
+    log_eval_metrics,
+    maybe_compute_generative_loss as maybe_compute_generative_loss,  # re-exported
+    resolve_caption_alignment,
+)
 from open_clip_train.metrics import DEFAULT_RETRIEVAL_CHUNK_SIZE
 from open_clip_train.metrics import get_clip_metrics
 from open_clip_train.scheduler import get_learning_rate
@@ -534,8 +543,13 @@ def evaluate(task, data, epoch, args, tb_writer=None, tokenizer=None):
         # accumulation and exact pair scoring remain O(N * D) memory and O(N^2)
         # compute respectively.
         cumulative_loss = 0.0
-        cumulative_gen_loss = 0.0
-        gen_loss_pad_id = getattr(get_model_from_task(task), 'pad_id', 0)
+        # Caption CE is accumulated by valid target *token* (fp64 sums of fp32
+        # per-token losses), not by weighting each batch's token mean with the number
+        # of captions. This makes val_generative_loss invariant to batch size /
+        # partition for variable-length captions and keeps empty-target batches NaN-free.
+        gen_acc = CaptionLossAccumulator()
+        eval_model = get_model_from_task(task)
+        gen_loss_pad_id = getattr(eval_model, 'pad_id', 0)
         all_primary_features, all_text_features = [], []
         with torch.inference_mode():
             for i, batch in enumerate(iter_eval_batches(
@@ -566,30 +580,43 @@ def evaluate(task, data, epoch, args, tb_writer=None, tokenizer=None):
                             F.cross_entropy(logits_per_text, labels)
                         ) / 2
                         cumulative_loss += total_loss * batch_size
-                        gen_loss = maybe_compute_generative_loss(
+
+                    # Caption validation loss, keeping the historical branch contract:
+                    # paired tasks (CoCa/MaMMUT/CLIP-family) recompute next-token CE from
+                    # ``logits`` (AR or prefix alignment); generative-only tasks
+                    # (GenLIP/GenLAP) supply a reduced ``caption_loss_ce`` scalar. Both are
+                    # accumulated by valid target token so the result is batch-partition
+                    # invariant and empty-target batches stay NaN-free.
+                    if paired:
+                        alignment = resolve_caption_alignment(
+                            model=eval_model, model_out=model_out, batch=batch,
+                        )
+                        args_alignment = _alignment_from_value(
+                            getattr(args, "caption_alignment", None))
+                        if args_alignment is not None:
+                            alignment = args_alignment
+                        gen_stats = caption_logits_batch_stats(
                             model_out,
-                            texts=batch.get("text"),
-                            text_valid=batch.get("text_valid"),
+                            batch,
                             pad_id=gen_loss_pad_id,
+                            model=eval_model,
+                            alignment=alignment,
                         )
                     else:
-                        # Prefer the pure next-token CE component so val_generative_loss stays
-                        # comparable (perplexity-like) when the auxiliary z-loss term is enabled;
-                        # caption_loss/loss include the weighted z term.
-                        gen_loss = model_out.get(
-                            "caption_loss_ce", model_out.get("caption_loss", model_out.get("loss")))
-
-                    if gen_loss is not None:
-                        cumulative_gen_loss += gen_loss * batch_size
+                        gen_stats = caption_scalar_batch_stats(
+                            model_out, batch, pad_id=gen_loss_pad_id)
+                    if gen_stats is not None:
+                        ce_sum, num_targets = gen_stats
+                        gen_acc.update(ce_sum, num_targets, batch_size)
                     num_samples += batch_size
                     if (i % 100) == 0:
                         if paired:
                             _logger.info(
                                 f"Eval Epoch: {epoch} [{num_samples} / {samples_per_val}]\t"
                                 f"Clip Loss: {cumulative_loss / num_samples:.6f}\t")
-                        if gen_loss is not None:
+                        if gen_acc.num_targets > 0:
                             _logger.info(
-                                f"Generative Loss: {cumulative_gen_loss / num_samples:.6f}\t")
+                                f"Generative Loss: {gen_acc.loss:.6f}\t")
 
             if is_rank0 and num_samples > 0:
                 if all_primary_features:
@@ -619,8 +646,8 @@ def evaluate(task, data, epoch, args, tb_writer=None, tokenizer=None):
                 else:
                     # Generative-only task (e.g. GenLIP): no retrieval metrics, just the LM/caption loss.
                     metrics.update({"epoch": epoch, "num_samples": num_samples})
-                if isinstance(cumulative_gen_loss, torch.Tensor):
-                    metrics.update({"val_generative_loss": (cumulative_gen_loss / num_samples).item()})
+                if gen_acc.num_batches > 0:
+                    metrics.update({"val_generative_loss": gen_acc.loss})
 
     if not is_rank0:
         return metrics

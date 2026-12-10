@@ -252,7 +252,12 @@ def evaluate(model, data, epoch, args, tb_writer=None, tokenizer=None):
         # accumulation and exact pair scoring remain O(N * D) memory and O(N^2)
         # compute respectively.
         cumulative_loss = 0.0
-        cumulative_gen_loss = 0.0
+        # Caption CE is weighted by valid target tokens (fp64 sums of fp32 per-token
+        # losses) so the validation caption loss is invariant to batch size/partition
+        # for variable-length captions; empty-target batches contribute zero.
+        gen_acc = eval_utils.CaptionLossAccumulator()
+        eval_model = unwrap_model(model)
+        gen_pad_id = getattr(eval_model, 'pad_id', 0)
         all_image_features, all_text_features = [], []
         with torch.inference_mode():
             for i, batch in enumerate(dataloader):
@@ -280,21 +285,38 @@ def evaluate(model, data, epoch, args, tb_writer=None, tokenizer=None):
                         F.cross_entropy(logits_per_text, labels)
                     ) / 2
 
-                    gen_loss = maybe_compute_generative_loss(
-                        model_out, texts=texts, pad_id=getattr(unwrap_model(model), 'pad_id', 0))
-
                 cumulative_loss += total_loss * batch_size
                 num_samples += batch_size
-                if gen_loss is not None:
-                    cumulative_gen_loss += gen_loss * batch_size
+                # Caption validation CE outside the autocast block: the stats helper
+                # upcasts logits to fp32 for the reduction and accumulates token sums
+                # in fp64 (the legacy helper used to run inside autocast and then weighted
+                # each batch token mean by caption count, which drifted with batch size).
+                stats_batch = {"text": texts, "text_valid": batch.get("text_valid")}
+                alignment = eval_utils.resolve_caption_alignment(
+                    model=eval_model, model_out=model_out, batch=stats_batch,
+                )
+                args_alignment = eval_utils._alignment_from_value(
+                    getattr(args, "caption_alignment", None))
+                if args_alignment is not None:
+                    alignment = args_alignment
+                gen_stats = eval_utils.caption_logits_batch_stats(
+                    model_out,
+                    stats_batch,
+                    pad_id=gen_pad_id,
+                    model=eval_model,
+                    alignment=alignment,
+                )
+                if gen_stats is not None:
+                    ce_sum, num_targets = gen_stats
+                    gen_acc.update(ce_sum, num_targets, batch_size)
                 if is_master(args) and (i % 100) == 0:
                     logging.info(
                         f"Eval Epoch: {epoch} [{num_samples} / {samples_per_val}]\t"
                         f"Clip Loss: {cumulative_loss / num_samples:.6f}\t")
 
-                    if gen_loss is not None:
+                    if gen_acc.num_targets > 0:
                         logging.info(
-                            f"Generative Loss: {cumulative_gen_loss / num_samples:.6f}\t")
+                            f"Generative Loss: {gen_acc.loss:.6f}\t")
 
             retrieval_chunk_size = getattr(
                 args,
@@ -315,9 +337,8 @@ def evaluate(model, data, epoch, args, tb_writer=None, tokenizer=None):
             metrics.update(
                 {**val_metrics, "clip_val_loss": loss.item(), "epoch": epoch, "num_samples": num_samples}
             )
-            if gen_loss is not None:
-                gen_loss = cumulative_gen_loss / num_samples
-                metrics.update({"val_generative_loss": gen_loss.item()})
+            if gen_acc.num_batches > 0:
+                metrics.update({"val_generative_loss": gen_acc.loss})
 
     if not metrics:
         return metrics
