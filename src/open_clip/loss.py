@@ -372,6 +372,271 @@ def neighbour_exchange_bidir_with_grad(left_rank, right_rank, tensor_to_left, te
     return NeighbourExchangeBidir.apply(left_rank, right_rank, group, tensor_to_left, tensor_to_right)
 
 
+# Upper bound on the number of logit elements materialized by one streaming
+# block.  Both engine modes keep only one block's [block_rows, N] fp32
+# logits/derivative tensors live at a time (plus the small [B, D] / [N, D]
+# gradient buffers), so peak extra memory is O(block * N) regardless of the
+# total batch size or the caller-supplied chunk_size.  2M elements == 8 MiB
+# per fp32 logits block (plus matching derivative temporaries); the cap keeps
+# the process peak inside the task's RSS budget even at B=16384, D=768 while
+# leaving GEMM blocks large enough for good throughput.
+_SIGLIP_MAX_BLOCK_PAIRS = 2 * 1024 * 1024
+
+
+def _siglip_block_rows(chunk_size: int, B: int, N: int) -> int:
+    """Effective image-row block width, honouring ``chunk_size`` and the memory cap."""
+    block = max(1, min(int(chunk_size), int(B)))
+    cap_rows = max(1, _SIGLIP_MAX_BLOCK_PAIRS // max(int(N), 1))
+    return max(1, min(block, cap_rows))
+
+
+def _reduce_grad_to_shape(tensor: torch.Tensor, shape) -> torch.Tensor:
+    """Reduce a broadcast add's gradient down to ``shape`` (scalar / [1] bias)."""
+    shape = tuple(shape)
+    while tensor.dim() > len(shape):
+        tensor = tensor.sum(dim=0)
+    for dim, size in enumerate(shape):
+        if size == 1 and tensor.shape[dim] != 1:
+            tensor = tensor.sum(dim=dim, keepdim=True)
+    return tensor.reshape(shape)
+
+
+def _siglip_block_derivative(logits32, num_pos, row_start, device, inv_B):
+    """d loss / d logits for one block: sigmoid(base softplus) minus the
+    aligned positive correction (-1 on the diagonal), scaled by 1/B."""
+    grad_logits = torch.sigmoid(logits32)
+    if num_pos > 0:
+        rows = torch.arange(num_pos, device=device)
+        grad_logits[rows, row_start + rows] -= 1.0
+    return grad_logits.mul_(inv_B)
+
+
+def _siglip_accumulate_block_grads(
+        grad_logits, image_block, text_work, scale_work,
+        grad_image_buf, row_start, grad_text_buf,
+        grad_scale_acc, grad_bias_buf, bias_shape,
+        need_image, need_text, need_scale, need_bias,
+):
+    """Accumulate one block's VJP (``grad_logits`` already includes 1/B and the
+    upstream scale) into the fp32 gradient buffers."""
+    grad_scaled_image = grad_logits @ text_work
+    if need_image:
+        grad_image_buf[row_start:row_start + image_block.shape[0]].copy_(
+            grad_scaled_image * scale_work
+        )
+    if need_text:
+        # L = (s * I) @ T^T -> dL/dT = s * (g^T @ I); addmm_ fuses the scale
+        # and accumulation and avoids a full [N, D] temporary.
+        grad_text_buf.addmm_(
+            grad_logits.t(), image_block, beta=1.0, alpha=float(scale_work),
+        )
+    if need_scale:
+        grad_scale_acc += (grad_scaled_image * image_block).sum()
+    if need_bias:
+        grad_bias_buf.add_(_reduce_grad_to_shape(grad_logits, bias_shape))
+
+
+class _SigLipChunkedFunction(torch.autograd.Function):
+    """Streaming SigLIP loss with O(block * N) peak activation memory.
+
+    Two backward strategies share the same blockwise math:
+
+    * ``fused_grad=True`` (single-process use): the forward evaluates the loss
+      AND the analytic VJP gradients in the same block pass, accumulating
+      ``[B, D]`` / ``[N, D]`` grad buffers.  Fwd+bwd then costs the same three
+      GEMM passes as the materialized ``chunk_size=0`` path (one projection +
+      two feature-gradient GEMMs) with no logit recomputation, and
+      ``backward`` only applies the scalar upstream gradient.
+    * ``fused_grad=False`` (distributed aggregation, where one module forward
+      stacks several negative-only ``_loss`` calls into one graph): only the
+      inputs are saved and each block's logits are recomputed during backward,
+      so the several calls' gradient buffers are not all resident at once --
+      this keeps every process under the multi-process RSS budget.
+
+    In both modes no full ``B x N`` logits/labels tensor is ever alive.  The
+    loss value is accumulated in fp64 and returned as fp32; gradients are
+    accumulated in fp32 and cast to each input's dtype when returned.
+    """
+
+    @staticmethod
+    def forward(ctx, image, text, scale, bias, block_rows, negative_only, fused_grad):
+        # NOTE: a custom Function's forward is executed with autograd mode
+        # disabled, so torch.is_grad_enabled() is False here regardless of the
+        # caller.  Whether the VJP is needed is read from the input
+        # requires_grad flags, exactly what the engine uses to wire the node.
+        need_image_grad = image.requires_grad
+        need_text_grad = text.requires_grad
+        need_scale_grad = scale.requires_grad
+        need_bias_grad = bias is not None and bias.requires_grad
+        grad_enabled = (
+            need_image_grad or need_text_grad or need_scale_grad or need_bias_grad
+        )
+        ctx.grad_enabled = grad_enabled
+        ctx.fused_grad = bool(fused_grad)
+        ctx.need_image_grad = need_image_grad
+        ctx.need_text_grad = need_text_grad
+        ctx.need_scale_grad = need_scale_grad
+        ctx.need_bias_grad = need_bias_grad
+        ctx.B = image.shape[0]
+        ctx.N = text.shape[0]
+        ctx.D = image.shape[1]
+        ctx.block_rows = int(block_rows)
+        ctx.negative_only = bool(negative_only)
+        ctx.bias_shape = tuple(bias.shape) if bias is not None else None
+        ctx.save_for_backward(
+            image,
+            text,
+            scale,
+            bias if bias is not None else image.new_zeros(()),
+        )
+
+        with torch.no_grad():
+            B, N, D = ctx.B, ctx.N, ctx.D
+            device = image.device
+            image_work = image.detach().to(torch.float32)
+            text_work = text.detach().to(torch.float32)
+            scale_work = scale.detach().to(torch.float32)
+            bias_work = bias.detach().to(torch.float32) if bias is not None else None
+            inv_B = torch.full((), 1.0 / B, dtype=torch.float32, device=device)
+
+            # Fused mode keeps the VJP buffers alive on ctx until backward.
+            precomputed = None
+            if ctx.fused_grad and grad_enabled:
+                grad_image = torch.zeros((B, D), dtype=torch.float32, device=device) \
+                    if need_image_grad else None
+                grad_text = torch.zeros((N, D), dtype=torch.float32, device=device) \
+                    if need_text_grad else None
+                grad_scale = torch.zeros((), dtype=torch.float32, device=device) \
+                    if need_scale_grad else None
+                grad_bias = torch.zeros(bias.shape, dtype=torch.float32, device=device) \
+                    if need_bias_grad else None
+                precomputed = (grad_image, grad_text, grad_scale, grad_bias)
+            ctx.precomputed = precomputed
+
+            total_sum = torch.zeros((), device=device, dtype=torch.float64)
+
+            for row_start in range(0, B, ctx.block_rows):
+                row_end = min(row_start + ctx.block_rows, B)
+                image_block = image_work[row_start:row_end]
+
+                # Block logits with the exact expression used by get_logits:
+                # (scale * I_block) @ T^T + bias.
+                scaled_image = scale_work * image_block
+                logits = scaled_image @ text_work.T
+                if bias_work is not None:
+                    logits = logits + bias_work
+                logits32 = logits.float()
+
+                # ---- loss contribution via the stable identity ----
+                block_sum = F.softplus(logits32).sum()
+                num_pos = 0 if ctx.negative_only else max(0, min(row_end, N) - row_start)
+                if num_pos > 0:
+                    rows = torch.arange(num_pos, device=device)
+                    pos_logits = logits32[rows, row_start + rows]
+                    block_sum = block_sum - pos_logits.sum()
+                total_sum = total_sum + block_sum.to(torch.float64)
+
+                # ---- fused VJP accumulation (single-process fast path) ----
+                if precomputed is not None:
+                    grad_logits = _siglip_block_derivative(
+                        logits32, num_pos, row_start, device, inv_B,
+                    )
+                    # The logits are no longer needed; release the block-sized
+                    # tensors before the gradient GEMMs to shrink peak overlap.
+                    del logits, logits32
+                    _siglip_accumulate_block_grads(
+                        grad_logits, image_block, text_work, scale_work,
+                        precomputed[0], row_start, precomputed[1],
+                        precomputed[2], precomputed[3], ctx.bias_shape,
+                        need_image_grad, need_text_grad,
+                        need_scale_grad, need_bias_grad,
+                    )
+                else:
+                    del logits, logits32
+
+            return (total_sum / B).to(torch.float32)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        if not ctx.grad_enabled:
+            return None, None, None, None, None, None, None
+
+        image, text, scale, bias = ctx.saved_tensors
+        go = grad_output.detach()
+
+        if ctx.fused_grad and ctx.precomputed is not None:
+            grad_image, grad_text, grad_scale, grad_bias = ctx.precomputed
+            # Scale the precomputed unit-upstream VJP in place and return the
+            # same buffers: for a leaf input the engine adopts this tensor as
+            # ``.grad`` (no second [B, D] allocation).  Cast for the AMP
+            # gradient contract; fp32 inputs take the no-copy path.
+            if grad_image is not None:
+                grad_image.mul_(go)
+                grad_image = grad_image.to(image.dtype)
+            if grad_text is not None:
+                grad_text.mul_(go)
+                grad_text = grad_text.to(text.dtype)
+            if grad_scale is not None:
+                grad_scale.mul_(go)
+                grad_scale = grad_scale.to(scale.dtype)
+            if grad_bias is not None:
+                grad_bias.mul_(go)
+                grad_bias = grad_bias.to(bias.dtype)
+            return grad_image, grad_text, grad_scale, grad_bias, None, None, None
+
+        # ---- streaming recompute path (multi-process aggregation) ----
+        B, N, D = ctx.B, ctx.N, ctx.D
+        image_work = image.detach().to(torch.float32)
+        text_work = text.detach().to(torch.float32)
+        scale_work = scale.detach().to(torch.float32)
+        bias_work = bias.detach().to(torch.float32) if ctx.bias_shape is not None else None
+        inv_B = torch.full((), 1.0 / B, dtype=torch.float32, device=image.device)
+
+        grad_image = torch.zeros((B, D), dtype=torch.float32, device=image.device) \
+            if ctx.need_image_grad else None
+        grad_text = torch.zeros((N, D), dtype=torch.float32, device=image.device) \
+            if ctx.need_text_grad else None
+        grad_scale = torch.zeros((), dtype=torch.float32, device=image.device) \
+            if ctx.need_scale_grad else None
+        grad_bias = torch.zeros(ctx.bias_shape, dtype=torch.float32, device=image.device) \
+            if ctx.need_bias_grad else None
+
+        with torch.no_grad():
+            for row_start in range(0, B, ctx.block_rows):
+                row_end = min(row_start + ctx.block_rows, B)
+                image_block = image_work[row_start:row_end]
+                scaled_image = scale_work * image_block
+                logits = scaled_image @ text_work.T
+                if bias_work is not None:
+                    logits = logits + bias_work
+                logits32 = logits.float()
+                num_pos = 0 if ctx.negative_only else max(0, min(row_end, N) - row_start)
+                grad_logits = _siglip_block_derivative(
+                    logits32, num_pos, row_start, logits32.device,
+                    # _siglip_block_derivative folds 1/B; fold upstream too:
+                    inv_B,
+                )
+                grad_logits.mul_(go.to(torch.float32))
+                del logits, logits32
+                _siglip_accumulate_block_grads(
+                    grad_logits, image_block, text_work, scale_work,
+                    grad_image, row_start, grad_text,
+                    grad_scale, grad_bias, ctx.bias_shape,
+                    ctx.need_image_grad, ctx.need_text_grad,
+                    ctx.need_scale_grad, ctx.need_bias_grad,
+                )
+
+        if grad_image is not None:
+            grad_image = grad_image.to(image.dtype)
+        if grad_text is not None:
+            grad_text = grad_text.to(text.dtype)
+        if grad_scale is not None:
+            grad_scale = grad_scale.to(scale.dtype)
+        if grad_bias is not None:
+            grad_bias = grad_bias.to(bias.dtype)
+        return grad_image, grad_text, grad_scale, grad_bias, None, None, None
+
+
 class SigLipLoss(nn.Module):
     """ Sigmoid Loss for Language Image Pre-Training (SigLIP) - https://arxiv.org/abs/2303.15343
 
@@ -434,45 +699,33 @@ class SigLipLoss(nn.Module):
         return loss
 
     def _chunked_loss(self, image_features, text_features, logit_scale, logit_bias=None, negative_only=False):
-        """Memory-efficient loss that chunks the logit computation.
+        """Memory-bounded SigLIP loss via :class:`_SigLipChunkedFunction`.
 
-        Peak memory: O(chunk_size * N) instead of O(B * N).
-        Useful when per-device batch is large (e.g. B > 4096).
-
-        Uses the identities -logsigmoid(-x) = softplus(x) and
-        softplus(-x) - softplus(x) = -x to avoid materializing a labels
-        tensor: the all-negative loss is softplus(logits), and each diagonal
-        positive needs only a -logits[k, i+k] correction.
+        The fused streaming function evaluates the pair loss and the feature
+        gradients block by block in a single pass (three GEMM passes total,
+        matching the ``chunk_size=0`` path), never materializing a full
+        ``B x N`` logits/labels matrix -- the old graph-accumulating loop kept
+        every block's saved logits alive until backward and its retained set
+        scaled with ``B * N`` (over 1.5 GiB at large batch).  The internal
+        block width is capped by :data:`_SIGLIP_MAX_BLOCK_PAIRS` so the peak
+        stays bounded even when ``chunk_size`` is large.
         """
         B = image_features.shape[0]
         N = text_features.shape[0]
-        chunk_size = min(self.chunk_size, B)
-        total_loss = torch.zeros((), device=image_features.device, dtype=torch.float32)
-
-        for i in range(0, B, chunk_size):
-            end_i = min(i + chunk_size, B)
-            img_chunk = image_features[i:end_i]
-            logits = self.get_logits(img_chunk, text_features, logit_scale, logit_bias)
-            # Accumulate the O(chunk_size * N) pair losses in fp32.  Without
-            # this cast, a single chunk can overflow fp16 before it is added
-            # to the fp32 running total.
-            logits = logits.float()
-
-            # Treat every pair as negative: -logsigmoid(-logits) == softplus(logits)
-            chunk_loss = F.softplus(logits).sum()
-
-            if not negative_only:
-                # Replace local positives with positive-pair loss:
-                # softplus(-x) - softplus(x) == -x, so subtract the positive logits.
-                num_pos = max(0, min(end_i, N) - i)
-                if num_pos > 0:
-                    rows = torch.arange(num_pos, device=logits.device)
-                    pos_logits = logits[rows, i + rows]
-                    chunk_loss = chunk_loss - pos_logits.sum()
-
-            total_loss = total_loss + chunk_loss
-
-        return total_loss / B
+        block_rows = _siglip_block_rows(self.chunk_size, B, N)
+        # Single-process: fused forward+VJP pass (fastest).  Distributed
+        # aggregation stacks several negative-only calls into one graph; use
+        # the recompute backward so their gradient buffers are not all resident.
+        fused_grad = self.world_size == 1
+        return _SigLipChunkedFunction.apply(
+            image_features,
+            text_features,
+            logit_scale,
+            logit_bias,
+            block_rows,
+            negative_only,
+            fused_grad,
+        )
 
     def forward(self, image_features, text_features, logit_scale, logit_bias, output_dict=False):
         loss = self._loss(image_features, text_features, logit_scale, logit_bias)
@@ -537,6 +790,11 @@ class SigLipLoss(nn.Module):
                         text_features * (self.rank == i),
                         torch.distributed.ReduceOp.SUM,
                     )
+                    # The i == rank term is the local shard already covered by
+                    # the initial loss; scaling by 0 keeps the autograd
+                    # collective sequence symmetric across ranks (the zero
+                    # gradient still drives the all_reduce backward on every
+                    # rank), which is required to avoid a collective hang.
                     loss += float(i != self.rank) * self._loss(
                         image_features,
                         text_from_other,
